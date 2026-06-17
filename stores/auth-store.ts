@@ -17,6 +17,7 @@ import { replaceWindowLocation, getPathPrefix, getLocaleFromPath, apiFetch } fro
 import { notifyParent } from '@/lib/iframe-bridge';
 import { snapshotAccount, restoreAccount, clearAllStores, evictAccount, evictAll } from '@/lib/account-state-manager';
 import type { Identity } from '@/lib/jmap/types';
+import { stalwartJmap, requireResult } from '@/lib/stalwart/jmap-passthrough';
 
 interface AuthState {
   isAuthenticated: boolean;
@@ -186,6 +187,49 @@ function loadIdentities(rawIdentities: Identity[], username: string): { identiti
   const primaryIdentity = identities[0] ?? null;
   useIdentityStore.getState().setIdentities(identities);
   return { identities, primaryIdentity };
+}
+
+async function getStalwartAugmentedIdentities(client: IJMAPClient): Promise<Identity[]> {
+  const baseIdentities = await client.getIdentities();
+
+  try {
+    const accountId = client.getAccountId();
+    const responses = await stalwartJmap([
+      ['x:Account/get', { accountId, ids: [accountId] }, '0'],
+    ]);
+    const result = requireResult<{
+      list: Array<{
+        aliases?: Record<string, { name?: string; enabled?: boolean }>;
+      }>;
+    }>(responses, 'x:Account/get');
+
+    const aliases = result.list?.[0]?.aliases
+      ? Object.values(result.list[0].aliases)
+          .flatMap((alias, index) => {
+            if (!alias || alias.enabled === false || !alias.name) return [];
+            return [{
+              id: `stalwart-alias:${alias.name}:${index}`,
+              name: alias.name,
+              email: alias.name,
+              mayDelete: false,
+            } satisfies Identity];
+          })
+      : [];
+
+    if (aliases.length === 0) {
+      return baseIdentities;
+    }
+
+    const existingEmails = new Set(baseIdentities.map((identity) => identity.email.trim().toLowerCase()));
+    const mergedAliases = aliases.filter((alias) => !existingEmails.has(alias.email.trim().toLowerCase()));
+
+    return mergedAliases.length > 0
+      ? [...baseIdentities, ...mergedAliases]
+      : baseIdentities;
+  } catch (error) {
+    debug.warn('auth', 'Failed to augment identities from Stalwart aliases:', error);
+    return baseIdentities;
+  }
 }
 
 function getLocaleLoginPath(): string {
@@ -1634,11 +1678,11 @@ export const useAuthStore = create<AuthState>()(
         const { client, username } = get();
         if (!client || !username) return;
         try {
-          const rawIdentities = await client.getIdentities();
+          const rawIdentities = await getStalwartAugmentedIdentities(client);
           const { identities, primaryIdentity } = loadIdentities(rawIdentities, username);
           set({ identities, primaryIdentity });
-        } catch {
-          // Silently fail - background sync should not surface errors to the user
+        } catch (error) {
+          debug.warn('auth', 'Background identity refresh failed:', error);
         }
       },
 
